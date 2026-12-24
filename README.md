@@ -12,7 +12,7 @@ chat — side by side for every player in the match.
 | Tab | Contents |
 | --- | --- |
 | **Overview** | Map and settings, a card per player (civ, team, colour, ladder rating, APM, villagers, military, age timings), and the full age-timing table. |
-| **Playback** | Watch the match from above on the real terrain: bases growing, fighting flaring up, the recording player's camera moving. Play/pause, 1x to 32x, and a scrubber. |
+| **Playback** | Watch the match from above on the real terrain, with an in-game style player bar showing each side's age and running totals. Play, rewind, step, scrub, 1x to 32x, zoom and pan, and a follow-camera mode. |
 | **Timeline** | Actions per minute for each player across the match, with age advances marked, plus a breakdown of what those actions were. |
 | **Build order** | Every building, unit, technology and age advance in order, filterable by player and by type. |
 | **Production** | Per-player totals: units queued, buildings placed and technologies researched, each with the time it first appeared. |
@@ -54,22 +54,55 @@ onto the window.
 
 ## The playback view
 
-Space plays and pauses, the arrow keys step ten seconds, Home and End jump to
-either edge.
+![Following a player's camera](docs/playback-follow.png)
 
-**What is real.** The terrain, elevation and every object on the map at the
-opening tick all come out of the header. Buildings appear at the instant their
+### Controls
+
+| | |
+| --- | --- |
+| **Space** | play / pause |
+| **R** | rewind (play backwards) |
+| **← →** | step back / forward 10 seconds |
+| **Home / End** | jump to start / end |
+| **+ −** or scroll | zoom |
+| drag | pan |
+| double-click | reset the view |
+
+The transport bar has the same moves as buttons: jump to start, back 30s, back
+10s, rewind, play, forward 10s, forward 30s, jump to end, plus a scrubber and a
+speed selector from 1x to 32x. Rewind and play run in opposite directions and
+each stops at its end of the match.
+
+**Follow** locks the view to a player's camera and zooms in, so you watch the
+match roughly as they saw it rather than from above. Only the player who
+recorded the replay has a camera track, so that is usually the only entry.
+
+### The player bar
+
+Each panel shows the player's colour, name, civilisation, the age they are in
+at the moment being shown, and four running totals. Those totals are
+*cumulative orders*, not live counts — the file records that a villager was
+queued, never that it was trained, died or was deleted. The panel says
+"queued" and "placed" for that reason. A player who resigns is marked **OUT**.
+
+Resources, population and score are not shown because a replay does not contain
+them. Nothing here is estimated.
+
+### What is real, and what is not
+
+**Real.** The terrain, elevation and every object on the map at the opening
+tick all come out of the header. Buildings appear at the instant their
 placement was ordered. The moving dots are commands — a move, an attack-move,
 an order — fading out over twenty-five seconds, so you see where each player
-was acting. The dashed rectangle is the camera of whoever recorded the replay,
-read from the view stream.
+was acting. The dashed rectangle is the recorder's camera.
 
-**What is not simulated.** A `.aoe2record` file stores commands, not game
-state; the game reproduces a match by re-running its own engine. Reconstructing
-where every unit stood would mean reimplementing Age of Empires II, so this
-view does not try. There are no unit positions here, only the orders that moved
-them, and no combat, no gathering, no build completion. Resources are drawn as
-they were at the start, because nothing records when a gold pile ran out.
+**Not simulated.** A `.aoe2record` file stores commands, not game state; the
+game reproduces a match by re-running its own engine. CaptureAge can show you
+every unit because it works alongside that engine. Reconstructing unit
+positions here would mean reimplementing Age of Empires II, so this view does
+not try: there are no units, only the orders that moved them, and no combat,
+gathering or build completion. Resources are drawn as they were at the start,
+because nothing records when a gold pile ran out.
 
 Terrain needs the map section of the header, which parses on everything the
 current game writes (save version 68.9). On save 66.6 replays it is not found,
@@ -135,13 +168,13 @@ src/aoe2ra/
     de_header.py   DE lobby header parser (the version-sensitive part)
     gamemap.py     terrain grid and starting objects
     parser.py      command stream -> Replay
-    playback.py    board state at any instant
+    playback.py    board state and per-player totals at any instant
     model.py       Replay, Player, Event, ChatMessage
     analysis.py    APM, age timings, build orders, tallies
     reference.py   civ / unit / tech / map name lookups
     discovery.py   finds the game's savegame folders
     export.py      JSON and CSV output
-  ui/              PySide6 window, views, charts and the playback canvas
+  ui/              PySide6 window, views, charts, HUD and the playback canvas
   cli.py           terminal front end
 ```
 
