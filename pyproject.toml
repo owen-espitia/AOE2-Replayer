@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aoe2-replay-analyzer"
+version = "1.0.0"
+description = "Desktop app for analysing Age of Empires II: Definitive Edition replays (.aoe2record)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "PySide6-Essentials>=6.6",
+    "mgz>=1.8.50",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.gui-scripts]
+aoe2-replay-analyzer = "aoe2ra.ui.app:main"
+
+[project.scripts]
+aoe2-replay-analyzer-cli = "aoe2ra.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
