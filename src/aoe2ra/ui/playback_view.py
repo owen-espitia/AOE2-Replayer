@@ -1,7 +1,7 @@
 """The bird's-eye playback: watch the match unfold on the real map."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -27,6 +27,7 @@ from ..core.gamemap import terrain_color
 from ..core.model import format_time
 from ..core.playback import DEFAULT_TRAIL_MS, Playback
 from . import theme
+from .hud import PlayerBar
 from .widgets import Card, ColorSwatch
 
 # The terrain grid is one pixel per tile; blow it up with hard edges before
@@ -35,6 +36,14 @@ TILE_BLOWUP = 4
 
 FRAME_MS = 33
 SPEEDS = [("1x", 1), ("2x", 2), ("4x", 4), ("8x", 8), ("16x", 16), ("32x", 32)]
+
+# Zoom of 1 shows the whole map; the game's own view is nearer this maximum.
+MAX_ZOOM = 10.0
+ZOOM_STEP = 1.25
+
+# How far back the step buttons jump.
+STEP_SMALL_MS = 10_000
+STEP_LARGE_MS = 30_000
 
 RESOURCE_COLORS = {
     "gold": "#f2c53d",
@@ -49,6 +58,8 @@ ACTIVITY_COLORS = {"attack": "#ff5a4f", "build": "#ffffff"}
 class MapCanvas(QWidget):
     """Draws the map as an isometric diamond, the way the game shows it."""
 
+    zoom_changed = Signal(float)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -62,6 +73,14 @@ class MapCanvas(QWidget):
         self._terrain: QImage | None = None
         self._colors: dict[int, str] = {}
         self._names: dict[int, str] = {}
+        # View state: zoom of 1 fits the whole map, focus is the map square
+        # sitting at the centre of the widget.
+        self.zoom = 1.0
+        self.focus: tuple[float, float] = (60.0, 60.0)
+        self.follow_player: int | None = None
+        self._drag_from = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.OpenHandCursor)
 
     # -- data -----------------------------------------------------------
     def set_playback(self, playback: Playback | None, colors: dict[int, str],
@@ -71,10 +90,50 @@ class MapCanvas(QWidget):
         self._names = names or {}
         self._terrain = self._build_terrain(playback)
         self.snapshot = playback.snapshot(0) if playback else None
+        self.reset_view()
         self.update()
+
+    def reset_view(self) -> None:
+        """Back to the whole map, centred."""
+        dimension = self.playback.dimension if self.playback else 120
+        self.zoom = 1.0
+        self.focus = (dimension / 2, dimension / 2)
+        self.follow_player = None
+        self.update()
+        self.zoom_changed.emit(self.zoom)
+
+    def set_zoom(self, zoom: float, anchor: QPointF | None = None) -> None:
+        """Zoom, keeping whatever is under ``anchor`` where it is."""
+        zoom = max(1.0, min(float(zoom), MAX_ZOOM))
+        if abs(zoom - self.zoom) < 1e-6:
+            return
+        before = self._unproject(anchor) if anchor is not None else None
+        self.zoom = zoom
+        if before is not None:
+            after = self._unproject(anchor)
+            self.focus = (
+                self.focus[0] + (before[0] - after[0]),
+                self.focus[1] + (before[1] - after[1]),
+            )
+        self._clamp_focus()
+        self.update()
+        self.zoom_changed.emit(self.zoom)
+
+    def _clamp_focus(self) -> None:
+        dimension = self.playback.dimension if self.playback else 120
+        margin = dimension * 0.08
+        self.focus = (
+            max(-margin, min(self.focus[0], dimension + margin)),
+            max(-margin, min(self.focus[1], dimension + margin)),
+        )
 
     def set_snapshot(self, snapshot) -> None:
         self.snapshot = snapshot
+        if self.follow_player is not None:
+            position = snapshot.cameras.get(self.follow_player) if snapshot else None
+            if position is not None:
+                self.focus = position
+                self._clamp_focus()
         self.update()
 
     @staticmethod
@@ -107,12 +166,15 @@ class MapCanvas(QWidget):
 
     # -- projection -----------------------------------------------------
     def _geometry(self) -> tuple[float, float, float]:
-        """Scale and origin that fit the diamond into the widget."""
+        """Scale and origin for the current zoom and focus."""
         dimension = self.playback.dimension if self.playback else 120
         width, height = self.width() - 16, self.height() - 16
-        scale = min(width / (2 * dimension), height / dimension)
-        scale = max(scale, 0.1)
-        return scale, self.width() / 2, (self.height() - dimension * scale) / 2
+        base = min(width / (2 * dimension), height / dimension)
+        scale = max(base * self.zoom, 0.05)
+        focus_x, focus_y = self.focus
+        origin_x = self.width() / 2 - (focus_x - focus_y) * scale
+        origin_y = self.height() / 2 - (focus_x + focus_y) * scale * 0.5
+        return scale, origin_x, origin_y
 
     def _project(self, x: float, y: float) -> QPointF:
         scale, origin_x, origin_y = self._geometry()
@@ -120,6 +182,55 @@ class MapCanvas(QWidget):
             (x - y) * scale + origin_x,
             (x + y) * scale * 0.5 + origin_y,
         )
+
+    def _unproject(self, point: QPointF) -> tuple[float, float]:
+        """Screen point back to map coordinates."""
+        scale, origin_x, origin_y = self._geometry()
+        difference = (point.x() - origin_x) / scale
+        total = 2 * (point.y() - origin_y) / scale
+        return (difference + total) / 2, (total - difference) / 2
+
+    # -- mouse ----------------------------------------------------------
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self.playback is None:
+            return
+        steps = event.angleDelta().y() / 120.0
+        if steps:
+            self.follow_player = None
+            self.set_zoom(self.zoom * (ZOOM_STEP ** steps), event.position())
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_from = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_from is None:
+            return
+        scale, _, _ = self._geometry()
+        delta = event.position() - self._drag_from
+        self._drag_from = event.position()
+        difference = -delta.x() / scale
+        total = -2 * delta.y() / scale
+        self.follow_player = None
+        self.focus = (
+            self.focus[0] + (difference + total) / 2,
+            self.focus[1] + (total - difference) / 2,
+        )
+        self._clamp_focus()
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_from = None
+        self.setCursor(Qt.OpenHandCursor)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self.reset_view()
+        event.accept()
 
     # -- painting -------------------------------------------------------
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -178,32 +289,20 @@ class MapCanvas(QWidget):
         painter.end()
 
     def _draw_hud(self, painter: QPainter, snapshot) -> None:
-        """Clock and per-player building counts, in the corner the map leaves free."""
-        painter.setPen(QColor(theme.TEXT))
-        clock_font = QFont(self.font().family(), 20)
+        """The match clock. Per-player counters live in the panels above."""
+        text = format_time(snapshot.time_ms)
+        box = QRectF(12, 8, 132, 36)
+        backing = QColor(theme.BACKGROUND)
+        backing.setAlpha(168)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(backing)
+        painter.drawRoundedRect(box, 6, 6)
+
+        clock_font = QFont(self.font().family(), 19)
         clock_font.setBold(True)
         painter.setFont(clock_font)
-        painter.drawText(QRectF(14, 8, 220, 30), Qt.AlignLeft | Qt.AlignVCenter,
-                         format_time(snapshot.time_ms))
-
-        counts: dict[int, int] = {}
-        for building in snapshot.buildings:
-            counts[building.player_number] = counts.get(building.player_number, 0) + 1
-
-        painter.setFont(QFont(self.font().family(), 10))
-        y = 44.0
-        for number in sorted(self._colors):
-            colour = QColor(self._colors[number])
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(colour)
-            painter.drawEllipse(QRectF(16, y + 3, 9, 9))
-            painter.setPen(QColor(theme.TEXT_MUTED))
-            name = self._names.get(number, f"Player {number}")
-            painter.drawText(
-                QRectF(32, y, 260, 16), Qt.AlignLeft | Qt.AlignVCenter,
-                f"{name} — {counts.get(number, 0)} buildings",
-            )
-            y += 19
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(box, Qt.AlignCenter, text)
 
     def _draw_resources(self, painter: QPainter, scale: float) -> None:
         radius = max(1.3, scale * 0.55)
@@ -278,6 +377,7 @@ class PlaybackView(QWidget):
         self.replay = None
         self.playback: Playback | None = None
         self._playing = False
+        self._direction = 1
         self._time_ms = 0
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -289,7 +389,11 @@ class PlaybackView(QWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
+        self.player_bar = PlayerBar()
+        layout.addWidget(self.player_bar)
+
         self.canvas = MapCanvas()
+        self.canvas.zoom_changed.connect(self._zoom_changed)
         card = Card("Match playback")
         card.add(self.canvas, 1)
         layout.addWidget(card, 1)
@@ -299,19 +403,40 @@ class PlaybackView(QWidget):
     # -- controls -------------------------------------------------------
     def _build_transport(self) -> QWidget:
         row = QHBoxLayout()
-        row.setSpacing(10)
+        row.setSpacing(6)
+
+        def button(text: str, tip: str, handler, width: int = 44) -> QPushButton:
+            widget = QPushButton(text)
+            widget.setToolTip(tip)
+            widget.setFixedWidth(width)
+            widget.clicked.connect(handler)
+            row.addWidget(widget)
+            return widget
+
+        button("⏮", "Back to the start (Home)", lambda: self.set_time(0))
+        button("◀◀", f"Back {STEP_LARGE_MS // 1000} seconds",
+               lambda: self.step(-STEP_LARGE_MS))
+        button("◀", f"Back {STEP_SMALL_MS // 1000} seconds (Left arrow)",
+               lambda: self.step(-STEP_SMALL_MS))
+
+        self.reverse_button = QPushButton("◀  Rewind")
+        self.reverse_button.setToolTip("Play backwards (R)")
+        self.reverse_button.setFixedWidth(104)
+        self.reverse_button.clicked.connect(self.toggle_rewind)
+        row.addWidget(self.reverse_button)
 
         self.play_button = QPushButton("▶  Play")
         self.play_button.setObjectName("Primary")
-        self.play_button.setFixedWidth(110)
+        self.play_button.setFixedWidth(104)
         self.play_button.clicked.connect(self.toggle_play)
         row.addWidget(self.play_button)
 
-        self.restart_button = QPushButton("⏮")
-        self.restart_button.setFixedWidth(42)
-        self.restart_button.setToolTip("Back to the start")
-        self.restart_button.clicked.connect(lambda: self.set_time(0))
-        row.addWidget(self.restart_button)
+        button("▶", f"Forward {STEP_SMALL_MS // 1000} seconds (Right arrow)",
+               lambda: self.step(STEP_SMALL_MS))
+        button("▶▶", f"Forward {STEP_LARGE_MS // 1000} seconds",
+               lambda: self.step(STEP_LARGE_MS))
+        button("⏭", "Jump to the end (End)",
+               lambda: self.set_time(self.playback.duration_ms if self.playback else 0))
 
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, 1000)
@@ -331,7 +456,8 @@ class PlaybackView(QWidget):
         for label, _ in SPEEDS:
             self.speed_box.addItem(label)
         self.speed_box.setCurrentIndex(2)
-        self.speed_box.setFixedWidth(70)
+        self.speed_box.setFixedWidth(68)
+        self.speed_box.setToolTip("Playback speed")
         row.addWidget(self.speed_box)
 
         bar = QWidget()
@@ -352,6 +478,25 @@ class PlaybackView(QWidget):
             box.stateChanged.connect(self._apply_toggles)
             row.addWidget(box)
             self.toggles[key] = box
+
+        row.addSpacing(14)
+        row.addWidget(QLabel("Follow"))
+        self.follow_box = QComboBox()
+        self.follow_box.setFixedWidth(150)
+        self.follow_box.setToolTip(
+            "Lock the view to a player's camera, as they saw the game"
+        )
+        self.follow_box.currentIndexChanged.connect(self._follow_changed)
+        row.addWidget(self.follow_box)
+
+        self.zoom_label = QLabel("Zoom 1.0x")
+        self.zoom_label.setObjectName("Muted")
+        self.zoom_label.setToolTip("Scroll to zoom, drag to pan, double-click to reset")
+        row.addWidget(self.zoom_label)
+
+        reset = QPushButton("Reset view")
+        reset.clicked.connect(self._reset_view)
+        row.addWidget(reset)
 
         row.addSpacing(10)
         self.players_box = QWidget()
@@ -384,6 +529,17 @@ class PlaybackView(QWidget):
         colors = {p.number: p.color_hex for p in replay.players}
         names = {p.number: p.display_name for p in replay.players}
         self.canvas.set_playback(self.playback, colors, names)
+        self.player_bar.set_players(replay.players)
+
+        self.follow_box.blockSignals(True)
+        self.follow_box.clear()
+        self.follow_box.addItem("Whole map", None)
+        for number in sorted(replay.camera_tracks):
+            player = replay.player(number)
+            if player is not None:
+                self.follow_box.addItem(player.display_name, number)
+        self.follow_box.setEnabled(self.follow_box.count() > 1)
+        self.follow_box.blockSignals(False)
 
         while self.players_layout.count():
             item = self.players_layout.takeAt(0)
@@ -412,22 +568,70 @@ class PlaybackView(QWidget):
         self.set_time(0)
 
     # -- transport ------------------------------------------------------
-    def toggle_play(self) -> None:
-        self.pause() if self._playing else self.play()
+    def _zoom_changed(self, zoom: float) -> None:
+        self.zoom_label.setText(f"Zoom {zoom:.1f}x")
+        if self.canvas.follow_player is None and self.follow_box.currentIndex() != 0:
+            self.follow_box.blockSignals(True)
+            self.follow_box.setCurrentIndex(0)
+            self.follow_box.blockSignals(False)
 
-    def play(self) -> None:
+    def _follow_changed(self) -> None:
+        number = self.follow_box.currentData()
+        if number is None:
+            self.canvas.reset_view()
+        else:
+            # Set the target first: zooming emits a signal that clears it.
+            self.canvas.follow_player = number
+            # Zoom in far enough that following actually shows a fight.
+            self.canvas.set_zoom(max(self.canvas.zoom, 3.0))
+            self.canvas.follow_player = number
+            self.set_time(self._time_ms)
+        self.zoom_label.setText(f"Zoom {self.canvas.zoom:.1f}x")
+
+    def _reset_view(self) -> None:
+        self.canvas.reset_view()
+        self.follow_box.setCurrentIndex(0)
+        self.zoom_label.setText("Zoom 1.0x")
+
+    def step(self, delta_ms: int) -> None:
+        """Jump by a fixed amount, pausing first so the jump sticks."""
+        self.pause()
+        self.set_time(self._time_ms + delta_ms)
+
+    def toggle_play(self) -> None:
+        if self._playing and self._direction > 0:
+            self.pause()
+        else:
+            self.play()
+
+    def toggle_rewind(self) -> None:
+        if self._playing and self._direction < 0:
+            self.pause()
+        else:
+            self.play(direction=-1)
+
+    def play(self, direction: int = 1) -> None:
         if self.playback is None:
             return
-        if self._time_ms >= self.playback.duration_ms:
+        self._direction = 1 if direction >= 0 else -1
+        if self._direction > 0 and self._time_ms >= self.playback.duration_ms:
             self._time_ms = 0
+        if self._direction < 0 and self._time_ms <= 0:
+            self._time_ms = self.playback.duration_ms
         self._playing = True
-        self.play_button.setText("❚❚  Pause")
+        self._refresh_transport()
         self.timer.start()
 
     def pause(self) -> None:
         self._playing = False
-        self.play_button.setText("▶  Play")
+        self._refresh_transport()
         self.timer.stop()
+
+    def _refresh_transport(self) -> None:
+        forward = self._playing and self._direction > 0
+        backward = self._playing and self._direction < 0
+        self.play_button.setText("❚❚  Pause" if forward else "▶  Play")
+        self.reverse_button.setText("❚❚  Pause" if backward else "◀  Rewind")
 
     def _speed(self) -> int:
         return SPEEDS[max(0, self.speed_box.currentIndex())][1]
@@ -435,9 +639,12 @@ class PlaybackView(QWidget):
     def _tick(self) -> None:
         if self.playback is None:
             return
-        self._time_ms += FRAME_MS * self._speed()
+        self._time_ms += FRAME_MS * self._speed() * self._direction
         if self._time_ms >= self.playback.duration_ms:
             self._time_ms = self.playback.duration_ms
+            self.pause()
+        elif self._time_ms <= 0:
+            self._time_ms = 0
             self.pause()
         self.set_time(self._time_ms)
 
@@ -450,9 +657,9 @@ class PlaybackView(QWidget):
         if self.playback is None:
             return
         self._time_ms = max(0, min(int(time_ms), self.playback.duration_ms))
-        self.canvas.set_snapshot(
-            self.playback.snapshot(self._time_ms, DEFAULT_TRAIL_MS)
-        )
+        snapshot = self.playback.snapshot(self._time_ms, DEFAULT_TRAIL_MS)
+        self.canvas.set_snapshot(snapshot)
+        self.player_bar.update_states(snapshot.players)
         if not self.slider.isSliderDown():
             self.slider.blockSignals(True)
             self.slider.setValue(
@@ -468,10 +675,18 @@ class PlaybackView(QWidget):
         key = event.key()
         if key == Qt.Key_Space:
             self.toggle_play()
+        elif key == Qt.Key_R:
+            self.toggle_rewind()
         elif key == Qt.Key_Left:
-            self.set_time(self._time_ms - 10_000)
+            self.step(-STEP_SMALL_MS)
         elif key == Qt.Key_Right:
-            self.set_time(self._time_ms + 10_000)
+            self.step(STEP_SMALL_MS)
+        elif key in (Qt.Key_Plus, Qt.Key_Equal):
+            self.canvas.set_zoom(self.canvas.zoom * ZOOM_STEP)
+            self._zoom_changed(self.canvas.zoom)
+        elif key == Qt.Key_Minus:
+            self.canvas.set_zoom(self.canvas.zoom / ZOOM_STEP)
+            self._zoom_changed(self.canvas.zoom)
         elif key == Qt.Key_Home:
             self.set_time(0)
         elif key == Qt.Key_End and self.playback is not None:

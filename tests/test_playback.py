@@ -112,3 +112,63 @@ def test_playback_survives_a_replay_without_terrain(replay_paths):
         pb.snapshot(pb.duration_ms)  # must not raise
         return
     pytest.skip("every available replay has terrain")
+
+
+# -- per-player live state --------------------------------------------------
+
+def test_counters_only_grow(playback):
+    """Every counter is a running total of orders, so none may ever fall."""
+    previous = {n: (0, 0, 0, 0) for n in playback.player_numbers}
+    for fraction in range(0, 11):
+        moment = playback.duration_ms * fraction // 10
+        for number in playback.player_numbers:
+            state = playback.player_state(number, moment)
+            current = (state.villagers_queued, state.military_queued,
+                       state.buildings, state.technologies)
+            assert all(now >= before for now, before in zip(current, previous[number]))
+            previous[number] = current
+
+
+def test_age_never_goes_backwards(playback):
+    for number in playback.player_numbers:
+        last = 0
+        for fraction in range(0, 21):
+            moment = playback.duration_ms * fraction // 20
+            index = playback.player_state(number, moment).age_index
+            assert index >= last
+            last = index
+
+
+def test_everyone_starts_in_the_dark_age(playback):
+    for number in playback.player_numbers:
+        state = playback.player_state(number, 0)
+        assert state.age == "Dark Age"
+        assert state.villagers_queued == 0
+        assert state.buildings == 0
+
+
+def test_resignation_sticks(replay_paths):
+    for path in replay_paths:
+        replay = parse_replay(str(path))
+        pb = Playback(replay)
+        for player in replay.players:
+            if player.resigned_at_ms is None:
+                continue
+            before = pb.player_state(player.number, player.resigned_at_ms - 1000)
+            after = pb.player_state(player.number, player.resigned_at_ms + 1000)
+            assert not before.resigned
+            assert after.resigned
+            assert pb.player_state(player.number, pb.duration_ms).resigned
+            return
+    pytest.skip("no resignations in the available replays")
+
+
+def test_final_counts_match_the_analysis(one_replay):
+    """The playback totals and the Production tab must not disagree."""
+    from aoe2ra.core.analysis import analyse
+
+    pb = Playback(one_replay)
+    for item in analyse(one_replay):
+        state = pb.player_state(item.player.number, pb.duration_ms)
+        assert state.villagers_queued == item.villagers_queued
+        assert state.military_queued == item.military_queued

@@ -111,7 +111,7 @@ def _tally(events: list[Event], weighted: bool) -> list[Tally]:
 MIN_ADVANCE_MS = 60_000
 
 
-def _age_timings(replay: Replay, number: int) -> list[AgeTiming]:
+def age_timings(replay: Replay, number: int) -> list[AgeTiming]:
     """Match each age-up click to the notification that completed it.
 
     Two wrinkles the game throws at us. Scenarios and "start in Castle" lobbies
@@ -181,7 +181,7 @@ def analyse_player(replay: Replay, player: Player) -> PlayerAnalysis:
         total_actions=total,
         apm=total / minutes,
         apm_series=replay.actions_per_minute.get(number, []),
-        ages=_age_timings(replay, number),
+        ages=age_timings(replay, number),
         villagers_queued=villagers,
         military_queued=military,
         units=_tally(queued, weighted=True),
