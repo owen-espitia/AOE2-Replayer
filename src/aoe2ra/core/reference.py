@@ -136,3 +136,23 @@ def color_name(color_id: int | None) -> str:
 def is_villager(object_id: int | None) -> bool:
     """True when the object id is one of the villager variants."""
     return object_id in VILLAGER_IDS
+
+
+def terrain_entry(terrain_id: int | None) -> dict | None:
+    """Raw terrain record (name plus per-elevation colours), or None."""
+    if terrain_id is None:
+        return None
+    for ds in (DE_DATASET, AOC_DATASET):
+        table = _dataset(ds).get("terrain") or {}
+        entry = table.get(str(terrain_id))
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def terrain_name(terrain_id: int | None) -> str:
+    """Terrain name, e.g. ``Dirt``."""
+    entry = terrain_entry(terrain_id)
+    if entry and entry.get("name"):
+        return entry["name"]
+    return "Unknown" if terrain_id is None else f"Terrain {terrain_id}"

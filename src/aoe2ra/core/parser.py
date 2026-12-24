@@ -35,11 +35,24 @@ from .model import (
 # consume, and single-player recordings sprinkle shorter ones through the
 # stream (one per save chapter). Neither length is self-describing, so we probe.
 START_OP = 5
+VIEWLOCK_OP = 3
 START_PAYLOAD_LENGTHS = (28, 8)
 VALID_OP_IDS = {1, 2, 3, 4, 5, 6, 7}
 
 # Actions that carry no player intent worth charting.
 NON_COMMAND_ACTIONS = {"SYNC", "VIEWLOCK"}
+
+# Actions that carry a map position and represent a player doing something
+# somewhere. Plotted as activity on the playback map.
+POSITIONAL_ACTIONS = {
+    "MOVE": "move", "ORDER": "order", "DE_ATTACK_MOVE": "attack",
+    "PATROL": "attack", "BUILD": "build", "WALL": "build", "FLARE": "flare",
+    "DE_AUTOSCOUT": "move", "GATHER_POINT": "order",
+}
+
+# One camera sample per player per this many milliseconds. The raw stream
+# carries one every game tick, which is far more than a map view can use.
+CAMERA_INTERVAL_MS = 500
 
 # Broad categories used for the action-mix breakdown.
 ACTION_CATEGORIES: dict[str, str] = {
@@ -128,6 +141,9 @@ def _read_body(handle: BinaryIO, offset: int) -> dict[str, Any]:
     clock = 0
     events: list[Event] = []
     chat: list[ChatMessage] = []
+    cameras: dict[int, list[tuple[int, float, float]]] = {}
+    camera_last: dict[int, int] = {}
+    movements: list[tuple[int, int, float, float, str]] = []
     counts: dict[int, dict[str, int]] = {}
     per_minute: dict[int, list[int]] = {}
     ratings: dict[int, dict[str, int]] = {}
@@ -139,10 +155,25 @@ def _read_body(handle: BinaryIO, offset: int) -> dict[str, Any]:
         peek = handle.read(4)
         if len(peek) < 4:
             break
-        if struct.unpack("<I", peek)[0] == START_OP:
+        op_id = struct.unpack("<I", peek)[0]
+        if op_id == START_OP:
             if not _consume_start_block(handle, prefer_long=first_block):
                 truncated = f"unreadable chapter marker at byte {position}"
                 break
+            first_block = False
+            continue
+        if op_id == VIEWLOCK_OP:
+            # x, y and the player whose camera it is. mgz discards the owner,
+            # so the payload is read here instead.
+            blob = handle.read(12)
+            if len(blob) < 12:
+                break
+            x, y, owner = struct.unpack("<ffI", blob)
+            if owner > 0 and x >= 0 and y >= 0:
+                previous = camera_last.get(owner)
+                if previous is None or clock - previous >= CAMERA_INTERVAL_MS:
+                    cameras.setdefault(owner, []).append((clock, float(x), float(y)))
+                    camera_last[owner] = clock
             first_block = False
             continue
         handle.seek(position)
@@ -160,7 +191,7 @@ def _read_body(handle: BinaryIO, offset: int) -> dict[str, Any]:
             clock += payload[0]
             continue
         if op_type is fast.Operation.VIEWLOCK:
-            continue
+            continue  # handled above, where the owner id is still readable
 
         if op_type is fast.Operation.CHAT:
             decoded = _decode_chat(payload)
@@ -195,6 +226,11 @@ def _read_body(handle: BinaryIO, offset: int) -> dict[str, Any]:
 
         counts.setdefault(number, {})
         counts[number][name] = counts[number].get(name, 0) + 1
+        kind = POSITIONAL_ACTIONS.get(name)
+        if kind is not None:
+            px, py = data.get("x"), data.get("y")
+            if px is not None and py is not None and px >= 0 and py >= 0:
+                movements.append((clock, number, float(px), float(py), kind))
         minute = clock // 60000
         series = per_minute.setdefault(number, [])
         while len(series) <= minute:
@@ -234,6 +270,8 @@ def _read_body(handle: BinaryIO, offset: int) -> dict[str, Any]:
         "duration_ms": clock,
         "events": events,
         "chat": chat,
+        "cameras": cameras,
+        "movements": movements,
         "action_counts": counts,
         "actions_per_minute": per_minute,
         "ratings": ratings,
@@ -306,8 +344,12 @@ def _assign_results(players: list[Player]) -> None:
             player.result = "won" if key == alive[0] else "lost"
 
 
-def parse_replay(path: str) -> Replay:
-    """Parse an ``.aoe2record`` file. Raises :class:`ReplayError` on failure."""
+def parse_replay(path: str, with_map: bool = True) -> Replay:
+    """Parse an ``.aoe2record`` file. Raises :class:`ReplayError` on failure.
+
+    ``with_map`` also reads the terrain grid and starting objects, which the
+    playback view needs. It costs about a tenth of a second.
+    """
     try:
         size = os.path.getsize(path)
     except OSError as exc:
@@ -317,7 +359,7 @@ def parse_replay(path: str) -> Replay:
     try:
         with open(path, "rb") as handle:
             try:
-                header = parse_header(handle)
+                header = parse_header(handle, with_map=with_map)
             except HeaderError as exc:
                 raise ReplayError(str(exc)) from exc
             if not header.tail_parsed:
@@ -369,4 +411,7 @@ def parse_replay(path: str) -> Replay:
         action_counts=body["action_counts"],
         actions_per_minute=body["actions_per_minute"],
         warnings=warnings,
+        map_data=header.map_data,
+        camera_tracks=body["cameras"],
+        movements=body["movements"],
     )

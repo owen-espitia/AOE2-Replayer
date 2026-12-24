@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .gamemap import MapData
 
 # Event kinds produced by the body parser.
 BUILD = "build"
@@ -107,6 +110,13 @@ class Replay:
     action_counts: dict[int, dict[str, int]] = field(default_factory=dict)
     actions_per_minute: dict[int, list[int]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # Terrain and starting objects. None when the header layout defeated us,
+    # in which case the map and playback views degrade rather than disappear.
+    map_data: "MapData | None" = None
+    # player number -> [(time_ms, x, y)], sampled from the camera stream.
+    camera_tracks: dict[int, list[tuple[int, float, float]]] = field(default_factory=dict)
+    # (time_ms, player, x, y, kind) for every command that named a map square.
+    movements: list[tuple[int, int, float, float, str]] = field(default_factory=list)
 
     @property
     def duration_label(self) -> str:

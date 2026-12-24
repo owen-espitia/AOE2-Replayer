@@ -32,6 +32,8 @@ from typing import Any
 from mgz.fast.header import decompress, parse_version
 from mgz.util import Version, unpack
 
+from .gamemap import MapData, parse_map_data
+
 STRING_MARKER = b"\x60\x0a"
 
 
@@ -145,6 +147,8 @@ class DeHeader:
     dlc_ids: list[int] = field(default_factory=list)
     strings: list[list[str]] = field(default_factory=list)
     tail_parsed: bool = True
+    # Terrain and starting objects; None when the layout defeated us.
+    map_data: MapData | None = None
 
     @property
     def occupied_players(self) -> list[RawPlayerSlot]:
@@ -262,12 +266,16 @@ def _parse_tail(data: io.BytesIO, save: float, header: DeHeader) -> None:
     header.mod_name = de_string(data).decode("utf-8", "replace")
 
 
-def parse(handle) -> DeHeader:
+def parse(handle, with_map: bool = False) -> DeHeader:
     """Parse the header of an open ``.aoe2record`` file.
 
     ``handle`` must be a binary file object positioned at the start of the file.
     Returns a :class:`DeHeader`. Raises :class:`HeaderError` if the file is not
     a readable DE recorded game.
+
+    Pass ``with_map`` to also read the terrain grid and starting objects. That
+    costs noticeably more time and memory, so the analysis views leave it off
+    and the map view turns it on.
     """
     try:
         data = decompress(handle)
@@ -367,10 +375,19 @@ def parse(handle) -> DeHeader:
         dlc_ids=dlc_ids,
     )
 
+    lobby_end = data.tell()
     try:
         _parse_tail(data, save, header)
     except (struct.error, ValueError, HeaderError):
         # Core data is already in hand; the tail is a bonus.
         header.tail_parsed = False
+
+    if with_map:
+        try:
+            header.map_data = parse_map_data(
+                data, map_dimension, save, num_players, search_from=lobby_end
+            )
+        except Exception:  # noqa: BLE001 - never lose the match over the map
+            header.map_data = None
 
     return header

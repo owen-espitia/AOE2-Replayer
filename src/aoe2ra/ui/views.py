@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from ..core.analysis import PlayerAnalysis, analyse, summarise
 from ..core.model import AGE, BUILD, QUEUE, RESEARCH, Replay, format_time
 from . import theme
-from .charts import BarBreakdown, LineChart, MapPlot, Series
+from .charts import BarBreakdown, LineChart, Series
 from .widgets import (
     Card,
     ColorSwatch,
@@ -412,64 +412,6 @@ class ProductionView(ReplayView):
             column_layout.addStretch(1)
             splitter.addWidget(column)
         self._layout.addWidget(splitter)
-
-
-class MapView(ReplayView):
-    """Where each player built and attacked."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
-
-        controls = QHBoxLayout()
-        self.show_builds = QCheckBox("Buildings")
-        self.show_builds.setChecked(True)
-        self.show_attacks = QCheckBox("Flares")
-        self.show_attacks.setChecked(True)
-        for box in (self.show_builds, self.show_attacks):
-            box.stateChanged.connect(self._rebuild)
-            controls.addWidget(box)
-        controls.addStretch(1)
-        hint = QLabel("Brighter marks happen later in the match")
-        hint.setObjectName("Muted")
-        controls.addWidget(hint)
-        bar = QWidget()
-        bar.setLayout(controls)
-        layout.addWidget(bar)
-
-        self.plot = MapPlot()
-        card = Card("Placements")
-        card.add(self.plot, 1)
-        layout.addWidget(card, 1)
-
-    def refresh(self) -> None:
-        self._rebuild()
-
-    def _rebuild(self) -> None:
-        if not self.replay:
-            return
-        colours = {p.number: p.color_hex for p in self.replay.players}
-        duration = max(1, self.replay.duration_ms)
-        points = []
-        for event in self.replay.events:
-            if event.x is None or event.y is None:
-                continue
-            if event.player_number not in colours:
-                continue
-            if event.kind in ("build", "wall") and not self.show_builds.isChecked():
-                continue
-            if event.kind == "flare" and not self.show_attacks.isChecked():
-                continue
-            if event.kind not in ("build", "wall", "flare"):
-                continue
-            kind = "attack" if event.kind == "flare" else "build"
-            points.append((
-                float(event.x), float(event.y), colours[event.player_number],
-                event.time_ms / duration, kind,
-            ))
-        self.plot.set_points(points, self.replay.map_dimension)
 
 
 class ChatView(ReplayView):

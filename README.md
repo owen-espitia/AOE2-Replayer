@@ -5,18 +5,20 @@ replays (`.aoe2record`). It finds the replays the game has already saved, reads
 them, and shows build orders, age timings, action rates, production totals and
 chat — side by side for every player in the match.
 
-![Overview](docs/overview.png)
+![Playback](docs/playback.png)
 
 ## What it shows
 
 | Tab | Contents |
 | --- | --- |
 | **Overview** | Map and settings, a card per player (civ, team, colour, ladder rating, APM, villagers, military, age timings), and the full age-timing table. |
+| **Playback** | Watch the match from above on the real terrain: bases growing, fighting flaring up, the recording player's camera moving. Play/pause, 1x to 32x, and a scrubber. |
 | **Timeline** | Actions per minute for each player across the match, with age advances marked, plus a breakdown of what those actions were. |
 | **Build order** | Every building, unit, technology and age advance in order, filterable by player and by type. |
 | **Production** | Per-player totals: units queued, buildings placed and technologies researched, each with the time it first appeared. |
-| **Map** | Where each player built, plotted on the map grid. Later placements are drawn brighter. |
 | **Chat** | Player chat and the game's own notifications. |
+
+![Overview](docs/overview.png)
 
 Any replay can be exported to JSON (the complete analysis) or CSV (the event
 log, or a one-row-per-player summary) from the **File** menu.
@@ -50,6 +52,29 @@ onto the window.
 .\.venv\Scripts\python.exe -m aoe2ra.cli replay.aoe2record --json out.json
 ```
 
+## The playback view
+
+Space plays and pauses, the arrow keys step ten seconds, Home and End jump to
+either edge.
+
+**What is real.** The terrain, elevation and every object on the map at the
+opening tick all come out of the header. Buildings appear at the instant their
+placement was ordered. The moving dots are commands — a move, an attack-move,
+an order — fading out over twenty-five seconds, so you see where each player
+was acting. The dashed rectangle is the camera of whoever recorded the replay,
+read from the view stream.
+
+**What is not simulated.** A `.aoe2record` file stores commands, not game
+state; the game reproduces a match by re-running its own engine. Reconstructing
+where every unit stood would mean reimplementing Age of Empires II, so this
+view does not try. There are no unit positions here, only the orders that moved
+them, and no combat, no gathering, no build completion. Resources are drawn as
+they were at the start, because nothing records when a gold pile ran out.
+
+Terrain needs the map section of the header, which parses on everything the
+current game writes (save version 68.9). On save 66.6 replays it is not found,
+and the view falls back to commands on a blank board and says so.
+
 ## How the parsing works
 
 A `.aoe2record` file is two parts: a zlib-compressed header describing the
@@ -57,6 +82,12 @@ lobby, and an uncompressed stream of every command issued during the match.
 
 * **The body** is read with [`mgz`](https://github.com/happyleavesaoc/aoc-mgz),
   which handles the command stream well and is largely version-independent.
+* **The terrain and starting objects** are read by `aoe2ra/core/gamemap.py`.
+  `mgz` never reaches them, because its lobby parser fails first. Rather than
+  counting bytes from a lobby layout that changes every patch, this finds the
+  map section by its own signature — the width, height and zone count that open
+  it — and validates the result by shape, so a wrong guess is rejected instead
+  of drawn.
 * **The header** is read by `aoe2ra/core/de_header.py`, written for this
   project. `mgz`'s own header parser is pinned to the save versions that
   existed when it was last released and fails on current DE patches (save
@@ -102,13 +133,15 @@ skips if there are none. Drop files into `tests/replays/` to pin a fixed set.
 src/aoe2ra/
   core/
     de_header.py   DE lobby header parser (the version-sensitive part)
+    gamemap.py     terrain grid and starting objects
     parser.py      command stream -> Replay
+    playback.py    board state at any instant
     model.py       Replay, Player, Event, ChatMessage
     analysis.py    APM, age timings, build orders, tallies
     reference.py   civ / unit / tech / map name lookups
     discovery.py   finds the game's savegame folders
     export.py      JSON and CSV output
-  ui/              PySide6 window, views and charts
+  ui/              PySide6 window, views, charts and the playback canvas
   cli.py           terminal front end
 ```
 

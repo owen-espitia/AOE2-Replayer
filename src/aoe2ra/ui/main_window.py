@@ -25,10 +25,10 @@ from ..core.model import Replay
 from ..core.parser import ReplayError, parse_replay
 from . import theme
 from .library import LibraryPanel
+from .playback_view import PlaybackView
 from .views import (
     BuildOrderView,
     ChatView,
-    MapView,
     OverviewView,
     ProductionView,
     TimelineView,
@@ -103,10 +103,10 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.views = {
             "Overview": OverviewView(),
+            "Playback": PlaybackView(),
             "Timeline": TimelineView(),
             "Build order": BuildOrderView(),
             "Production": ProductionView(),
-            "Map": MapView(),
             "Chat": ChatView(),
         }
         for name, view in self.views.items():
